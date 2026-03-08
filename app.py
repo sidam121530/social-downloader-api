@@ -90,14 +90,14 @@ def get_info():
 
 
 # ─── /download ───────────────────────────────────────────────────────
-@app.route('/download', methods=['POST'])
+@app.route('/download', methods=['GET'])
 def download_media():
     """
-    서버가 직접 파일 다운로드 후 앱에 스트리밍.
-    앱이 직접 플랫폼 URL을 호출하면 403이 뜨는 문제 해결.
+    GET /download?url=<encoded_url>
+    서버가 yt-dlp로 직접 다운로드 후 앱에 스트리밍.
+    FileSystem.downloadAsync 는 GET 전용이므로 쿼리 파라미터 사용.
     """
-    data = request.get_json()
-    url = (data or {}).get('url', '').strip()
+    url = request.args.get('url', '').strip()
     if not url:
         return jsonify({'error': 'URL이 필요합니다'}), 400
 
