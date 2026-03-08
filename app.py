@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 import yt_dlp
 import tempfile
 import os
@@ -7,87 +7,190 @@ import time
 
 app = Flask(__name__)
 
-# 임시 파일 자동 정리 (1시간 후)
-def cleanup(path, delay=3600):
-    def _clean():
-        time.sleep(delay)
-        try:
-            os.remove(path)
-        except:
-            pass
-    threading.Thread(target=_clean, daemon=True).start()
+# ─── 업데이트 체크 (시작 시 1회) ────────────────────────────────────
+def auto_update_ytdlp():
+    """서버 시작 시 yt-dlp를 최신 버전으로 자동 업데이트"""
+    try:
+        import subprocess
+        subprocess.run(
+            ['pip', 'install', '--upgrade', 'yt-dlp', '-q'],
+            timeout=60, capture_output=True
+        )
+        print('[yt-dlp] Auto-update complete')
+    except Exception as e:
+        print(f'[yt-dlp] Auto-update skipped: {e}')
 
+threading.Thread(target=auto_update_ytdlp, daemon=True).start()
+
+# ─── 공통 yt-dlp 옵션 ────────────────────────────────────────────────
+BASE_OPTS = {
+    'quiet': True,
+    'no_warnings': True,
+    'noplaylist': True,
+    # 인스타그램/틱톡 등 봇 우회
+    'http_headers': {
+        'User-Agent': (
+            'Mozilla/5.0 (Linux; Android 12; Pixel 6) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/120.0.0.0 Mobile Safari/537.36'
+        ),
+    },
+}
+
+def get_ydl_opts(extra=None):
+    opts = dict(BASE_OPTS)
+    if extra:
+        opts.update(extra)
+    return opts
+
+
+# ─── /health ─────────────────────────────────────────────────────────
+@app.route('/health', methods=['GET'])
+def health():
+    import yt_dlp as _ydl
+    return jsonify({
+        'status': 'ok',
+        'service': 'social-downloader-api',
+        'yt_dlp_version': _ydl.version.__version__,
+    })
+
+
+# ─── /info ───────────────────────────────────────────────────────────
 @app.route('/info', methods=['POST'])
 def get_info():
-    """URL에서 미디어 정보만 추출 (다운로드 URL 반환)"""
+    """메타데이터만 반환 (썸네일, 제목 등 미리보기용)"""
     data = request.get_json()
-    url = data.get('url', '').strip()
+    url = (data or {}).get('url', '').strip()
     if not url:
         return jsonify({'error': 'URL이 필요합니다'}), 400
 
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-    }
-
+    opts = get_ydl_opts({'skip_download': True})
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-
-            # 플레이리스트인 경우 첫 번째 항목
             if info.get('_type') == 'playlist':
                 info = info['entries'][0]
 
-            # 최적 형식 URL 찾기
-            media_url = None
-            media_type = 'video'
-            ext = 'mp4'
+        return jsonify({
+            'status': 'ok',
+            'title': info.get('title', 'download'),
+            'thumbnail': info.get('thumbnail'),
+            'duration': info.get('duration'),
+            'uploader': info.get('uploader'),
+            'ext': info.get('ext', 'mp4'),
+            'media_type': 'image' if info.get('ext') in ('jpg', 'jpeg', 'png', 'webp') else 'video',
+        })
+    except yt_dlp.utils.DownloadError as e:
+        msg = str(e)
+        if 'Private' in msg or 'Login' in msg or 'login' in msg:
+            return jsonify({'error': '비공개 콘텐츠입니다. 로그인이 필요해요.'}), 403
+        return jsonify({'error': f'추출 실패: {msg[:200]}'}), 400
+    except Exception as e:
+        return jsonify({'error': str(e)[:200]}), 500
 
-            # formats에서 최고 화질 mp4 선택
-            formats = info.get('formats', [])
-            mp4_formats = [f for f in formats if f.get('ext') == 'mp4' and f.get('url')]
 
-            if mp4_formats:
-                # 비트레이트 기준 정렬
-                mp4_formats.sort(key=lambda x: x.get('tbr') or x.get('vbr') or 0, reverse=True)
-                media_url = mp4_formats[0]['url']
-            elif info.get('url'):
-                media_url = info['url']
-                ext = info.get('ext', 'mp4')
+# ─── /download ───────────────────────────────────────────────────────
+@app.route('/download', methods=['POST'])
+def download_media():
+    """
+    서버가 직접 파일 다운로드 후 앱에 스트리밍.
+    앱이 직접 플랫폼 URL을 호출하면 403이 뜨는 문제 해결.
+    """
+    data = request.get_json()
+    url = (data or {}).get('url', '').strip()
+    if not url:
+        return jsonify({'error': 'URL이 필요합니다'}), 400
 
-            # 이미지 콘텐츠 처리
-            if not media_url or info.get('ext') in ('jpg', 'jpeg', 'png', 'webp'):
-                media_url = info.get('thumbnail') or info.get('url')
-                media_type = 'image'
-                ext = 'jpg'
+    tmp_dir = tempfile.mkdtemp()
+    out_tmpl = os.path.join(tmp_dir, '%(id)s.%(ext)s')
 
-            if not media_url:
-                return jsonify({'error': '다운로드 가능한 미디어를 찾지 못했습니다'}), 404
+    opts = get_ydl_opts({
+        'format': 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'outtmpl': out_tmpl,
+        'merge_output_format': 'mp4',
+        'postprocessors': [{
+            'key': 'FFmpegVideoConvertor',
+            'preferedformat': 'mp4',
+        }],
+        # 최대 파일 크기 200MB 제한
+        'max_filesize': 200 * 1024 * 1024,
+    })
 
-            return jsonify({
-                'status': 'ok',
-                'media_url': media_url,
-                'media_type': media_type,
-                'ext': ext,
-                'title': info.get('title', 'download'),
-                'thumbnail': info.get('thumbnail'),
-                'duration': info.get('duration'),
-                'uploader': info.get('uploader'),
-            })
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info.get('_type') == 'playlist':
+                info = info['entries'][0]
+
+        # 다운로드된 파일 찾기
+        downloaded = None
+        for fname in os.listdir(tmp_dir):
+            fpath = os.path.join(tmp_dir, fname)
+            if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
+                downloaded = fpath
+                break
+
+        if not downloaded:
+            return jsonify({'error': '파일을 찾지 못했습니다'}), 500
+
+        ext = os.path.splitext(downloaded)[1].lstrip('.')
+        mime = 'video/mp4' if ext == 'mp4' else (
+            'image/jpeg' if ext in ('jpg', 'jpeg') else
+            'image/png' if ext == 'png' else
+            'application/octet-stream'
+        )
+        filename = f"download_{int(time.time())}.{ext}"
+        file_size = os.path.getsize(downloaded)
+
+        def stream_and_cleanup(path, tmp):
+            try:
+                with open(path, 'rb') as f:
+                    while True:
+                        chunk = f.read(64 * 1024)  # 64KB
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                # 전송 후 임시 파일 삭제
+                try:
+                    os.remove(path)
+                    os.rmdir(tmp)
+                except Exception:
+                    pass
+
+        headers = {
+            'Content-Disposition': f'attachment; filename="{filename}"',
+            'Content-Length': str(file_size),
+            'Content-Type': mime,
+        }
+        return Response(
+            stream_and_cleanup(downloaded, tmp_dir),
+            status=200,
+            headers=headers,
+            direct_passthrough=True,
+        )
 
     except yt_dlp.utils.DownloadError as e:
         msg = str(e)
-        if 'Private' in msg or 'Login' in msg:
-            return jsonify({'error': '비공개 콘텐츠 - 로그인이 필요합니다'}), 403
-        return jsonify({'error': f'다운로드 오류: {msg}'}), 400
+        # 임시 폴더 정리
+        try:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        if 'Private' in msg or 'Login' in msg or 'login' in msg:
+            return jsonify({'error': '비공개 콘텐츠입니다. 로그인이 필요해요.'}), 403
+        if 'Unsupported URL' in msg:
+            return jsonify({'error': '지원하지 않는 URL 형식이에요.'}), 400
+        return jsonify({'error': f'다운로드 실패: {msg[:200]}'}), 400
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        try:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        return jsonify({'error': str(e)[:200]}), 500
 
-@app.route('/health', methods=['GET'])
-def health():
-    return jsonify({'status': 'ok', 'service': 'social-downloader-api'})
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
